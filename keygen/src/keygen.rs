@@ -35,6 +35,7 @@ use {
         write_keypair, write_keypair_file,
     },
     solana_message::Message,
+    solana_ml_dsa_keypair::MlDsa44Keypair,
     solana_pubkey::Pubkey,
     solana_remote_wallet::remote_wallet::RemoteWalletManager,
     solana_signer::Signer,
@@ -253,6 +254,22 @@ fn app<'a>(num_threads: &'a str, crate_version: &'a str) -> Command<'a> {
                         .takes_value(true)
                         .value_parser(SignerSourceParserBuilder::default().allow_all().build())
                         .help("Filepath or URL to a keypair"),
+                ),
+        )
+        .subcommand(
+            Command::new("new-ml-dsa-44")
+                .about("Generate a dedicated ML-DSA-44 finalization key")
+                .arg(
+                    Arg::new("outfile")
+                        .short('o')
+                        .long("outfile")
+                        .value_name("FILEPATH")
+                        .takes_value(true)
+                        .required(true)
+                        .help(
+                            "Store the raw secret seed here and the registration key in \
+                             FILEPATH.pub",
+                        ),
                 ),
         )
         .subcommand(
@@ -519,6 +536,39 @@ fn write_bls_pubkey_file(
     Ok(())
 }
 
+fn write_ml_dsa_keypair(outfile: &str) -> std::io::Result<()> {
+    use std::{fs, io::Write, path::Path};
+
+    if let Some(dir) = Path::new(outfile).parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let public_path = format!("{outfile}.pub");
+    let keypair = MlDsa44Keypair::new();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Do not overwrite either half of an existing keypair.
+    let mut seed = options.open(outfile)?;
+    let mut public = match options.open(&public_path) {
+        Ok(file) => file,
+        Err(err) => {
+            drop(seed);
+            let _ = fs::remove_file(outfile);
+            return Err(err);
+        }
+    };
+    seed.write_all(keypair.seed())?;
+    seed.sync_all()?;
+    public.write_all(keypair.public_key())?;
+    public.sync_all()?;
+    println!("Wrote ML-DSA-44 seed to {outfile} and registration key to {public_path}");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn error::Error>> {
     let default_num_threads = num_cpus::get().to_string();
     let matches = app(&default_num_threads, solana_version::version!())
@@ -539,6 +589,9 @@ fn do_main(matches: &ArgMatches) -> Result<(), Box<dyn error::Error>> {
     let subcommand = matches.subcommand().unwrap();
 
     match subcommand {
+        ("new-ml-dsa-44", matches) => {
+            write_ml_dsa_keypair(matches.get_one::<String>("outfile").unwrap())?;
+        }
         ("pubkey", matches) => {
             let pubkey =
                 get_keypair_from_matches(matches, config, &mut wallet_manager)?.try_pubkey()?;
@@ -971,6 +1024,35 @@ mod tests {
 
         // run clap internal assert statements
         app(&default_num_threads, solana_version).debug_assert();
+    }
+
+    #[test]
+    fn test_new_ml_dsa_44() {
+        let dir = tempdir().unwrap();
+        let path = tmp_outfile_path(&dir, "finality");
+        let args = ["solana-keygen", "new-ml-dsa-44", "--outfile", &path];
+        process_test_command(&args).unwrap();
+        let seed: [u8; 32] = std::fs::read(&path).unwrap().try_into().unwrap();
+        let public_path = format!("{path}.pub");
+        let public = std::fs::read(&public_path).unwrap();
+        assert_eq!(
+            public.as_slice(),
+            MlDsa44Keypair::from_seed(&seed).public_key()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(process_test_command(&args).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), seed);
+        std::fs::remove_file(&path).unwrap();
+        assert!(process_test_command(&args).is_err());
+        assert!(!std::path::Path::new(&path).exists());
+        assert_eq!(std::fs::read(public_path).unwrap(), public);
     }
 
     #[test]

@@ -44,6 +44,7 @@ use {
     solana_rpc_client_api::config::RpcGetVoteAccountsConfig,
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
     solana_system_interface::error::SystemError,
+    solana_vote::ml_dsa::{PUBLIC_KEY_BYTES, register_ml_dsa_44},
     solana_vote_interface::{
         error::VoteError,
         instruction::{
@@ -558,6 +559,36 @@ impl VoteSubCommands for App<'_, '_> {
                 ),
         )
         .subcommand(
+            SubCommand::with_name("vote-register-ml-dsa-44")
+                .about(
+                    "Register or replace the ML-DSA-44 finalization key. The fee payer funds rent.",
+                )
+                .arg(pubkey!(
+                    Arg::with_name("vote_account_pubkey")
+                        .index(1)
+                        .value_name("VOTE_ACCOUNT_ADDRESS")
+                        .required(true),
+                    "Vote account to register"
+                ))
+                .arg(
+                    Arg::with_name("ml_dsa_public_key")
+                        .index(2)
+                        .value_name("PUBLIC_KEY_FILE")
+                        .required(true)
+                        .help("Raw .pub file from solana-keygen new-ml-dsa-44"),
+                )
+                .arg(
+                    Arg::with_name("authorized_withdrawer")
+                        .long("authorized-withdrawer")
+                        .value_name("AUTHORIZED_KEYPAIR")
+                        .takes_value(true)
+                        .validator(is_valid_signer)
+                        .help("Authorized withdrawer [default: cli config keypair]"),
+                )
+                .offline_args()
+                .arg(fee_payer_arg()),
+        )
+        .subcommand(
             SubCommand::with_name("withdraw-from-vote-account")
                 .about("Withdraw lamports from a vote account into a specified account")
                 .arg(pubkey!(
@@ -1041,6 +1072,50 @@ pub fn parse_vote_get_account_command(
             starting_epoch,
         },
     ))
+}
+
+pub fn parse_vote_register_ml_dsa_44(
+    matches: &ArgMatches<'_>,
+    default_signer: &DefaultSigner,
+    wallet_manager: &mut Option<Rc<RemoteWalletManager>>,
+) -> Result<CliCommandInfo, CliError> {
+    let vote_account_pubkey =
+        pubkey_of_signer(matches, "vote_account_pubkey", wallet_manager)?.unwrap();
+    let path = matches.value_of("ml_dsa_public_key").unwrap();
+    use std::io::Read;
+    let mut public_key = Box::new([0u8; PUBLIC_KEY_BYTES]);
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| CliError::BadParameter(format!("{path}: {err}")))?;
+    let invalid_key = || {
+        CliError::BadParameter(format!(
+            "Expected a {PUBLIC_KEY_BYTES}-byte ML-DSA-44 public key in {path}"
+        ))
+    };
+    file.read_exact(public_key.as_mut_slice())
+        .map_err(|_| invalid_key())?;
+    if file
+        .read(&mut [0u8])
+        .map_err(|err| CliError::BadParameter(format!("{path}: {err}")))?
+        != 0
+    {
+        return Err(invalid_key());
+    }
+    let (withdrawer, withdrawer_key) = signer_of(matches, "authorized_withdrawer", wallet_manager)?;
+    let (payer, payer_key) = signer_of(matches, FEE_PAYER_ARG.name, wallet_manager)?;
+    let signers =
+        default_signer.generate_unique_signers(vec![payer, withdrawer], matches, wallet_manager)?;
+    Ok(CliCommandInfo {
+        command: CliCommand::VoteRegisterMlDsa44 {
+            vote_account_pubkey,
+            public_key,
+            withdraw_authority: signers.index_of(withdrawer_key).unwrap(),
+            fee_payer: signers.index_of(payer_key).unwrap(),
+            blockhash_query: BlockhashQuery::new_from_matches(matches),
+            sign_only: matches.is_present(SIGN_ONLY_ARG.name),
+            dump_transaction_message: matches.is_present(DUMP_TRANSACTION_MESSAGE.name),
+        },
+        signers: signers.signers,
+    })
 }
 
 pub fn parse_withdraw_from_vote_account(
@@ -2264,6 +2339,51 @@ pub async fn process_withdraw_from_vote_account(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn process_vote_register_ml_dsa_44(
+    rpc_client: &RpcClient,
+    config: &CliConfig<'_>,
+    vote_account_pubkey: &Pubkey,
+    public_key: &[u8; PUBLIC_KEY_BYTES],
+    withdraw_authority: SignerIndex,
+    fee_payer: SignerIndex,
+    blockhash_query: &BlockhashQuery,
+    sign_only: bool,
+    dump_transaction_message: bool,
+) -> ProcessResult {
+    let payer = config.signers[fee_payer].pubkey();
+    let instruction = register_ml_dsa_44(
+        vote_account_pubkey,
+        &config.signers[withdraw_authority].pubkey(),
+        &payer,
+        public_key,
+    );
+    let blockhash = blockhash_query
+        .get_blockhash(rpc_client, config.commitment)
+        .await?;
+    let message = MessageBuilder::new(vec![instruction]).build(&payer);
+    let tx = message_into_signed_transaction(message, &config.signers, blockhash, sign_only)?;
+    if sign_only {
+        return return_signers_with_config(
+            &tx,
+            &config.output_format,
+            &ReturnSignersConfig {
+                dump_transaction_message,
+            },
+        );
+    }
+    check_account_for_fee_with_commitment(rpc_client, &payer, &tx.message, config.commitment)
+        .await?;
+    let result = rpc_client
+        .send_and_confirm_transaction_with_spinner_and_config(
+            &tx,
+            config.commitment,
+            config.send_transaction_config,
+        )
+        .await;
+    log_instruction_custom_error::<VoteError>(result, config)
+}
+
 pub async fn process_close_vote_account(
     rpc_client: &RpcClient,
     config: &CliConfig<'_>,
@@ -2343,6 +2463,11 @@ fn deserialize_vote_state(
     vote_account: &Account,
     vote_account_pubkey: &Pubkey,
 ) -> Result<VoteStateV4, CliError> {
+    if vote_account.data.len() == PUBLIC_KEY_BYTES {
+        return Err(CliError::RpcRequestError(format!(
+            "{vote_account_pubkey} holds a registration key, expected vote state"
+        )));
+    }
     VoteStateV4::deserialize(&vote_account.data, vote_account_pubkey).map_err(|_| {
         CliError::RpcRequestError(
             "Account data could not be deserialized to vote state".to_string(),
@@ -2424,6 +2549,61 @@ mod tests {
     fn make_tmp_file() -> (String, NamedTempFile) {
         let tmp_file = NamedTempFile::new().unwrap();
         (String::from(tmp_file.path().to_str().unwrap()), tmp_file)
+    }
+
+    #[test]
+    fn test_register_ml_dsa_44() {
+        let vote = Pubkey::new_unique();
+        let withdrawer = Keypair::new();
+        let funder = Keypair::new();
+        let (withdrawer_path, mut withdrawer_file) = make_tmp_file();
+        let (funder_path, mut funder_file) = make_tmp_file();
+        let (key_path, _key_file) = make_tmp_file();
+        write_keypair(&withdrawer, withdrawer_file.as_file_mut()).unwrap();
+        write_keypair(&funder, funder_file.as_file_mut()).unwrap();
+        let default_signer = DefaultSigner::new("", &withdrawer_path);
+        let matches = get_clap_app("test", "desc", "version").get_matches_from(vec![
+            "test",
+            "vote-register-ml-dsa-44",
+            &vote.to_string(),
+            &key_path,
+            "--fee-payer",
+            &funder_path,
+        ]);
+        // A raw secret seed must never be accepted as the public key.
+        std::fs::write(&key_path, [9; 32]).unwrap();
+        assert!(parse_command(&matches, &default_signer, &mut None).is_err());
+        let key = [42; PUBLIC_KEY_BYTES];
+        std::fs::write(&key_path, key).unwrap();
+        let info = parse_command(&matches, &default_signer, &mut None).unwrap();
+        assert_eq!(
+            info.command,
+            CliCommand::VoteRegisterMlDsa44 {
+                vote_account_pubkey: vote,
+                public_key: Box::new(key),
+                withdraw_authority: 0,
+                fee_payer: 1,
+                blockhash_query: BlockhashQuery::Rpc(Source::Cluster),
+                sign_only: false,
+                dump_transaction_message: false,
+            }
+        );
+        assert_eq!(info.signers[0].pubkey(), withdrawer.pubkey());
+        assert_eq!(info.signers[1].pubkey(), funder.pubkey());
+        let ix = register_ml_dsa_44(&vote, &withdrawer.pubkey(), &funder.pubkey(), &key);
+        let message = MessageBuilder::new(vec![ix]).build(&funder.pubkey());
+        let tx = message_into_signed_transaction(
+            message,
+            &[&withdrawer, &funder],
+            Hash::new_unique(),
+            false,
+        )
+        .unwrap();
+        let solana_message::VersionedMessage::V1(message) = &tx.message else {
+            panic!("registration requires a V1 message");
+        };
+        assert_eq!(message.instructions[0].data.len(), 1316);
+        assert!(tx.is_signed());
     }
 
     #[test]

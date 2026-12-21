@@ -44,6 +44,7 @@ solana-derivation-path = { workspace = true }
 solana-instruction = { version = "=4.0.0", features = ["wincode"] }
 solana-keypair = "=4.0.1"
 solana-message = { version = "=6.0.0", features = ["wincode"] }
+solana-ml-dsa-keypair = { workspace = true }
 solana-pubkey = { version = "=4.4.0", default-features = false }
 solana-remote-wallet = { workspace = true, features = ["keystone"] }
 solana-seed-derivable = { workspace = true }

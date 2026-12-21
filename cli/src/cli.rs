@@ -313,6 +313,15 @@ pub enum CliCommand {
         compute_unit_price: Option<u64>,
     },
     // Vote Commands
+    VoteRegisterMlDsa44 {
+        vote_account_pubkey: Pubkey,
+        public_key: Box<[u8; solana_vote::ml_dsa::PUBLIC_KEY_BYTES]>,
+        withdraw_authority: SignerIndex,
+        fee_payer: SignerIndex,
+        blockhash_query: BlockhashQuery,
+        sign_only: bool,
+        dump_transaction_message: bool,
+    },
     CreateVoteAccount {
         vote_account: SignerIndex,
         seed: Option<String>,
@@ -775,6 +784,9 @@ pub fn parse_command(
             _ => unreachable!(),
         },
         // Vote Commands
+        ("vote-register-ml-dsa-44", Some(matches)) => {
+            parse_vote_register_ml_dsa_44(matches, default_signer, wallet_manager)
+        }
         ("create-vote-account", Some(matches)) => {
             parse_create_vote_account(matches, default_signer, wallet_manager)
         }
@@ -1475,6 +1487,28 @@ pub async fn process_command(config: &CliConfig<'_>) -> ProcessResult {
         }
 
         // Vote Commands
+        CliCommand::VoteRegisterMlDsa44 {
+            vote_account_pubkey,
+            public_key,
+            withdraw_authority,
+            fee_payer,
+            blockhash_query,
+            sign_only,
+            dump_transaction_message,
+        } => {
+            process_vote_register_ml_dsa_44(
+                &rpc_client,
+                config,
+                vote_account_pubkey,
+                public_key,
+                *withdraw_authority,
+                *fee_payer,
+                blockhash_query,
+                *sign_only,
+                *dump_transaction_message,
+            )
+            .await
+        }
 
         // Create vote account
         CliCommand::CreateVoteAccount {
