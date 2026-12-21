@@ -30,7 +30,8 @@ use {
 /// Max new packets per slot in steady state:
 /// - Notarize + Finalize votes
 /// - NotarizeFallback + Notarize + FastFinalize + Finalize certificates
-const NEW_PACKETS_PER_SLOT: usize = 6;
+/// - Three SIMD-0772 datagrams per directly finalized block
+const NEW_PACKETS_PER_SLOT: usize = 9;
 
 /// The amount of packets we should send per second from the standstill queue
 const STANDSTILL_REFRESH_BATCH_SIZE: usize = 20;
@@ -617,15 +618,15 @@ mod tests {
     fn test_rate_limit_pps_for_slot_duration() {
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(100)),
-            80
+            110
         );
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(200)),
-            50
+            65
         );
         assert_eq!(
             rate_limit_pps_for_slot_duration(Duration::from_millis(400)),
-            35
+            43
         );
     }
 

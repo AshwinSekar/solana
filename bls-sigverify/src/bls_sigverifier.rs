@@ -95,6 +95,7 @@ pub struct SigVerifierContext {
 }
 
 pub struct SigVerifierChannels {
+    pub pq_fragments: Option<Sender<Datagram>>,
     pub(crate) packet_receiver: Receiver<Datagram>,
     pub(crate) certificate_receiver: Receiver<(Slot, UnverifiedCertificate)>,
     pub(crate) channel_to_repair: EvictingSender<VerifiedVotorSlotsMessage>,
@@ -113,6 +114,7 @@ impl SigVerifierChannels {
         channel_to_metrics: ConsensusMetricsEventSender,
     ) -> Self {
         Self {
+            pq_fragments: None,
             packet_receiver,
             certificate_receiver,
             channel_to_repair,
@@ -335,12 +337,19 @@ impl SigVerifier {
         let mut cert_groups = HashMap::<CertificateType, Vec<CertPayload>>::new();
         let mut num_pkts = 0u64;
         let my_shred_version = self.cluster_info.my_shred_version();
-        for Datagram {
+        for datagram @ Datagram {
             peer_pubkey: sender_identity_pubkey,
             message,
             ..
         } in datagrams
         {
+            if message.first() == Some(&agave_votor_messages::pq::VERSION) {
+                // Never wait for PQ verification or feed fragments to BLS.
+                if let Some(sender) = &self.channels.pq_fragments {
+                    let _ = sender.try_send(datagram.clone());
+                }
+                continue;
+            }
             let sender_identity_pubkey = NodePubkey(*sender_identity_pubkey);
             num_pkts = num_pkts.saturating_add(1);
             let Ok(msg) = VersionedWireConsensusMessage::deserialize_with_expected_shred_version(

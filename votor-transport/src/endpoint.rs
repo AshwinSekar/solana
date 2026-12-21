@@ -35,7 +35,7 @@ use {
 pub(crate) const ENDPOINT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Envelope used to report incoming packets.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Datagram {
     pub peer_pubkey: Pubkey,
     pub peer_address: SocketAddr,
