@@ -7,6 +7,12 @@ use {
 };
 
 pub fn parse_vote(data: &[u8], vote_pubkey: &Pubkey) -> Result<VoteAccountType, ParseAccountError> {
+    // A Vote-owned registration PDA contains arbitrary ML-DSA-44 bytes.
+    if data.len() == 1312 {
+        return Err(ParseAccountError::AccountNotParsable(
+            crate::parse_account_data::ParsableAccount::Vote,
+        ));
+    }
     let vote_state =
         VoteStateV4::deserialize(data, vote_pubkey).map_err(ParseAccountError::from)?;
     let epoch_credits = vote_state
@@ -172,6 +178,7 @@ mod test {
             VoteAccountType::Vote(expected_vote_state)
         );
 
+        assert!(parse_vote(&vote_account_data[..1312], &vote_pubkey).is_err());
         let bad_data = vec![0; 4];
         assert!(parse_vote(&bad_data, &vote_pubkey).is_err());
     }

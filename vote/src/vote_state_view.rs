@@ -267,6 +267,10 @@ enum VoteStateFrame {
 impl VoteStateFrame {
     /// Parse a serialized vote state and verify structure.
     fn try_new(bytes: &[u8]) -> Result<Self> {
+        // The Vote Program also owns raw SIMD-0772 keys, with arbitrary prefixes.
+        if bytes.len() == crate::ml_dsa::PUBLIC_KEY_BYTES {
+            return Err(VoteStateViewError::UnsupportedVersion);
+        }
         let version = {
             let mut cursor = std::io::Cursor::new(bytes);
             solana_serialize_utils::cursor::read_u32(&mut cursor)

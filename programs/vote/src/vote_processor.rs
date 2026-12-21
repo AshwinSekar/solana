@@ -13,6 +13,7 @@ use {
     solana_transaction_context::{
         instruction::InstructionContext, instruction_accounts::BorrowedInstructionAccount,
     },
+    solana_vote::ml_dsa::{PUBLIC_KEY_BYTES, REGISTER_ML_DSA_44},
     solana_vote_interface::{instruction::VoteInstruction, program::id, state::VoteAuthorize},
     std::collections::HashSet,
 };
@@ -80,6 +81,23 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
     let mut me = instruction_context.try_borrow_instruction_account(0)?;
     if *me.get_owner() != id() {
         return Err(InstructionError::InvalidAccountOwner);
+    }
+
+    if invoke_context.get_feature_set().register_ml_dsa_44 {
+        // The registration PDA is also Vote-owned. Its arbitrary key bytes must
+        // never be deserialized as a vote account, even with a valid-looking tag.
+        if me.get_data().len() == PUBLIC_KEY_BYTES {
+            return Err(InstructionError::InvalidAccountData);
+        }
+        // SIMD-0772 is the only instruction allowed to consume over 1,232
+        // bytes. Decode its fixed prefix until the SDK exposes variant 21.
+        if let Some(payload) = data.strip_prefix(&REGISTER_ML_DSA_44.to_le_bytes()) {
+            let key = *payload
+                .first_chunk::<PUBLIC_KEY_BYTES>()
+                .ok_or(InstructionError::InvalidInstructionData)?;
+            drop(me);
+            return vote_state::register_ml_dsa_44(invoke_context, &key);
+        }
     }
 
     let signers = instruction_context.get_signers()?;

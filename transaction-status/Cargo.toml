@@ -45,6 +45,7 @@ solana-system-interface = { workspace = true, features = ["wincode"] }
 solana-transaction = { workspace = true, features = ["blake3", "wincode"] }
 solana-transaction-error = { workspace = true }
 solana-transaction-status-client-types = { workspace = true }
+solana-vote = { workspace = true }
 solana-vote-interface = { workspace = true, features = ["serde", "wincode"] }
 solana-zk-sdk-pod = { workspace = true }
 spl-associated-token-account-interface = { workspace = true, features = ["borsh"] }

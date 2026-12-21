@@ -20,6 +20,7 @@ use {
         IndexOfAccount, instruction::InstructionContext,
         instruction_accounts::BorrowedInstructionAccount,
     },
+    solana_vote::ml_dsa::{PUBLIC_KEY_BYTES, REGISTRATION_SEED, registration_address},
     solana_vote_interface::{error::VoteError, instruction::CommissionKind, program::id},
     std::collections::HashSet,
 };
@@ -276,6 +277,93 @@ pub fn update_commission_collector<S: std::hash::BuildHasher>(
     }
 
     vote_state.set_vote_account_state(&mut vote_account)
+}
+
+// Keep the prototype's exact V4 check local. Switch to the V5 reader when
+// SIMD-0701 lands. The general handler would also accept and convert V3.
+fn registration_withdrawer(data: &[u8]) -> Result<Pubkey, InstructionError> {
+    if VoteStateV4::is_correct_size_and_initialized(data)
+        && let VoteStateVersionsInline::V4(state) = VoteStateVersionsInline::deserialize(data)?
+    {
+        Ok(state.authorized_withdrawer)
+    } else {
+        Err(InstructionError::InvalidAccountData)
+    }
+}
+
+/// Register or replace the ML-DSA-44 public key at the canonical Vote PDA.
+pub(crate) fn register_ml_dsa_44(
+    invoke_context: &mut InvokeContext,
+    public_key: &[u8; PUBLIC_KEY_BYTES],
+) -> Result<(), InstructionError> {
+    let context = invoke_context
+        .transaction_context
+        .get_current_instruction_context()?;
+    context.check_number_of_instruction_accounts(5)?;
+    let vote = *context.get_key_of_instruction_account(0)?;
+    let withdrawer =
+        registration_withdrawer(context.try_borrow_instruction_account(0)?.get_data())?;
+    if context.get_key_of_instruction_account(2)? != &withdrawer
+        || !context.is_instruction_account_signer(2)?
+        || !context.is_instruction_account_signer(3)?
+    {
+        return Err(InstructionError::MissingRequiredSignature);
+    }
+    if !context.is_instruction_account_writable(1)?
+        || !context.is_instruction_account_writable(3)?
+    {
+        return Err(InstructionError::InvalidArgument);
+    }
+    let funder = *context.get_key_of_instruction_account(3)?;
+    if !system_program::check_id(context.try_borrow_instruction_account(3)?.get_owner()) {
+        return Err(InstructionError::InvalidAccountOwner);
+    }
+    if !system_program::check_id(context.get_key_of_instruction_account(4)?) {
+        return Err(InstructionError::IncorrectProgramId);
+    }
+    let (pda, bump) = registration_address(&vote);
+    if context.get_key_of_instruction_account(1)? != &pda {
+        return Err(InstructionError::InvalidSeeds);
+    }
+    let mut registration = context.try_borrow_instruction_account(1)?;
+    if registration.get_owner() == &id() {
+        if registration.get_data().len() != PUBLIC_KEY_BYTES {
+            return Err(InstructionError::InvalidAccountData);
+        }
+        registration.get_data_mut()?.copy_from_slice(public_key);
+        return Ok(());
+    }
+    if !system_program::check_id(registration.get_owner()) {
+        return Err(InstructionError::InvalidAccountOwner);
+    }
+    if !registration.get_data().is_empty() {
+        return Err(InstructionError::InvalidAccountData);
+    }
+    let rent = invoke_context
+        .environment_config
+        .sysvar_cache()
+        .get_rent()?;
+    let shortfall = rent
+        .minimum_balance(PUBLIC_KEY_BYTES)
+        .saturating_sub(registration.get_lamports());
+    drop(registration);
+    if shortfall > 0 {
+        invoke_context
+            .native_invoke_signed(system_instruction::transfer(&funder, &pda, shortfall), &[])?;
+    }
+    let seeds: &[&[u8]] = &[vote.as_ref(), REGISTRATION_SEED, &[bump]];
+    invoke_context.native_invoke_signed(
+        system_instruction::allocate(&pda, PUBLIC_KEY_BYTES as u64),
+        &[seeds],
+    )?;
+    invoke_context.native_invoke_signed(system_instruction::assign(&pda, &id()), &[seeds])?;
+    invoke_context
+        .transaction_context
+        .get_current_instruction_context()?
+        .try_borrow_instruction_account(1)?
+        .get_data_mut()?
+        .copy_from_slice(public_key);
+    Ok(())
 }
 
 /// Deposit delegator rewards into a vote account (SIMD-0123).

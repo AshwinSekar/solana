@@ -5,6 +5,7 @@ use {
     base64::{Engine, prelude::BASE64_STANDARD},
     serde_json::json,
     solana_message::{AccountKeys, compiled_instruction::CompiledInstruction},
+    solana_vote::ml_dsa::{PUBLIC_KEY_BYTES, REGISTER_ML_DSA_44},
     solana_vote_interface::instruction::VoteInstruction,
 };
 
@@ -13,8 +14,6 @@ pub fn parse_vote(
     instruction: &CompiledInstruction,
     account_keys: &AccountKeys,
 ) -> Result<ParsedInstructionEnum, ParseInstructionError> {
-    let vote_instruction: VoteInstruction = wincode::deserialize(&instruction.data)
-        .map_err(|_| ParseInstructionError::InstructionNotParsable(ParsableProgram::Vote))?;
     match instruction.accounts.iter().max() {
         Some(index) if (*index as usize) < account_keys.len() => {}
         _ => {
@@ -24,6 +23,28 @@ pub fn parse_vote(
             ));
         }
     }
+    if let Some(data) = instruction
+        .data
+        .strip_prefix(&REGISTER_ML_DSA_44.to_le_bytes())
+    {
+        let public_key = data.first_chunk::<PUBLIC_KEY_BYTES>().ok_or(
+            ParseInstructionError::InstructionNotParsable(ParsableProgram::Vote),
+        )?;
+        check_num_vote_accounts(&instruction.accounts, 5)?;
+        return Ok(ParsedInstructionEnum {
+            instruction_type: "registerMlDsa44Pubkey".to_string(),
+            info: json!({
+                "voteAccount": account_keys[instruction.accounts[0] as usize].to_string(),
+                "registrationAccount": account_keys[instruction.accounts[1] as usize].to_string(),
+                "withdrawAuthority": account_keys[instruction.accounts[2] as usize].to_string(),
+                "funder": account_keys[instruction.accounts[3] as usize].to_string(),
+                "systemProgram": account_keys[instruction.accounts[4] as usize].to_string(),
+                "publicKey": BASE64_STANDARD.encode(public_key),
+            }),
+        });
+    }
+    let vote_instruction: VoteInstruction = wincode::deserialize(&instruction.data)
+        .map_err(|_| ParseInstructionError::InstructionNotParsable(ParsableProgram::Vote))?;
     match vote_instruction {
         VoteInstruction::InitializeAccount(vote_init) => {
             check_num_vote_accounts(&instruction.accounts, 4)?;
@@ -214,6 +235,30 @@ mod test {
             state::{VoteAuthorize, VoteInit, VoteInitV2, VoteStateV4},
         },
     };
+
+    #[test]
+    fn test_parse_register_ml_dsa_44() {
+        let vote = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let key = [5; PUBLIC_KEY_BYTES];
+        let registration =
+            solana_vote::ml_dsa::register_ml_dsa_44(&vote, &authority, &authority, &key);
+        let mut message = Message::new(&[registration], Some(&authority));
+        let keys = AccountKeys::new(&message.account_keys, None);
+        let ix = &mut message.instructions[0];
+        let parsed = parse_vote(ix, &keys).unwrap();
+        assert_eq!(parsed.instruction_type, "registerMlDsa44Pubkey");
+        assert_eq!(parsed.info["publicKey"], BASE64_STANDARD.encode(key));
+        assert_eq!(parsed.info["funder"], authority.to_string());
+        assert_eq!(parsed.info["withdrawAuthority"], authority.to_string());
+        ix.data.push(0);
+        assert_eq!(parse_vote(ix, &keys).unwrap(), parsed);
+        ix.data.truncate(1315);
+        assert!(parse_vote(ix, &keys).is_err());
+        ix.data.push(5);
+        ix.accounts.pop();
+        assert!(parse_vote(ix, &keys).is_err());
+    }
 
     #[test]
     fn test_parse_vote_initialize_ix() {
