@@ -20,6 +20,7 @@ use {
     wincode::{SchemaRead, SchemaWrite, WriteResult, adapter::DiscardSeq, len::BincodeLen},
 };
 
+pub type MlDsaKeys = HashMap<Pubkey, [u8; solana_vote::ml_dsa::PUBLIC_KEY_BYTES]>;
 pub type NodeIdToVoteAccounts = HashMap<Pubkey, NodeVoteAccounts>;
 pub type EpochAuthorizedVoters = HashMap<Pubkey, Pubkey>;
 
@@ -238,6 +239,9 @@ pub enum VersionedEpochStakes {
         #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
         #[wincode(skip)]
         bls_pubkey_to_rank_map: OnceLock<Arc<BLSPubkeyToRankMap>>,
+        #[cfg_attr(feature = "stable-abi", stable_abi_sample(with = "Default::default()"))]
+        #[wincode(skip)]
+        ml_dsa_keys: OnceLock<Arc<MlDsaKeys>>,
     },
 }
 
@@ -255,6 +259,7 @@ impl From<DeserializableVersionedEpochStakes> for VersionedEpochStakes {
             node_id_to_vote_accounts: Arc::new(node_id_to_vote_accounts),
             epoch_authorized_voters: Arc::new(epoch_authorized_voters),
             bls_pubkey_to_rank_map: OnceLock::new(),
+            ml_dsa_keys: OnceLock::new(),
         }
     }
 }
@@ -272,6 +277,7 @@ impl VersionedEpochStakes {
             node_id_to_vote_accounts: Arc::new(node_id_to_vote_accounts),
             epoch_authorized_voters: Arc::new(epoch_authorized_voters),
             bls_pubkey_to_rank_map: OnceLock::new(),
+            ml_dsa_keys: OnceLock::new(),
         }
     }
 
@@ -336,6 +342,27 @@ impl VersionedEpochStakes {
                 epoch_authorized_voters,
                 ..
             } => epoch_authorized_voters,
+        }
+    }
+
+    pub fn ml_dsa_keys(&self) -> Option<&MlDsaKeys> {
+        let Self::Current { ml_dsa_keys, .. } = self;
+        ml_dsa_keys.get().map(Arc::as_ref)
+    }
+
+    pub(crate) fn cache_ml_dsa_keys(
+        &self,
+        load: impl Fn(&Pubkey) -> Option<[u8; solana_vote::ml_dsa::PUBLIC_KEY_BYTES]>,
+    ) {
+        let Self::Current { ml_dsa_keys, .. } = self;
+        let keys: MlDsaKeys = self
+            .stakes()
+            .vote_accounts()
+            .iter()
+            .filter_map(|(address, _)| Some((*address, load(address)?)))
+            .collect();
+        if !keys.is_empty() {
+            let _ = ml_dsa_keys.set(Arc::new(keys));
         }
     }
 

@@ -1053,6 +1053,7 @@ mod tests {
         solana_pubkey::{self as pubkey, Pubkey},
         solana_rent::Rent,
         solana_signer::Signer as _,
+        solana_vote::ml_dsa::{PUBLIC_KEY_BYTES, registration_address},
         std::{
             cmp, iter,
             str::FromStr as _,
@@ -1086,7 +1087,7 @@ mod tests {
             Features::All => FeatureSet::all_enabled(),
         };
 
-        let config = create_genesis_config_with_leader_ex(
+        let mut config = create_genesis_config_with_leader_ex(
             mint_lamports,
             &mint_keypair.pubkey(),
             &validator_pubkey,
@@ -1102,6 +1103,17 @@ mod tests {
             vec![],
         );
 
+        if features == Features::All {
+            // The leader must still be admitted when PQ registration is mandatory.
+            let mut registration = solana_account::Account::empty(
+                config.rent.minimum_balance(PUBLIC_KEY_BYTES),
+                &solana_sdk_ids::vote::ID,
+            );
+            registration.data = vec![7; PUBLIC_KEY_BYTES];
+            config
+                .accounts
+                .insert(registration_address(&vote_account_pubkey).0, registration);
+        }
         (config, mint_keypair)
     }
 

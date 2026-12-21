@@ -217,6 +217,22 @@ impl VoteAccounts {
         minimum_vote_account_balance: u64,
         block_revenue_sharing: bool,
     ) -> VoteAccounts {
+        self.filter_for_vat(
+            max_vote_accounts,
+            minimum_vote_account_balance,
+            block_revenue_sharing,
+            |_| true,
+        )
+    }
+
+    /// Apply bank-dependent eligibility before finding the stake cutoff.
+    pub fn filter_for_vat(
+        &self,
+        max_vote_accounts: usize,
+        minimum_vote_account_balance: u64,
+        block_revenue_sharing: bool,
+        eligible: impl Fn(&Pubkey) -> bool,
+    ) -> VoteAccounts {
         assert!(max_vote_accounts > 0, "max_vote_accounts must be > 0");
         let capacity = max_vote_accounts.min(self.vote_accounts.len());
         let mut entries_to_sort: Vec<(&Pubkey, &VoteAccount, u64)> = Vec::with_capacity(capacity);
@@ -235,7 +251,7 @@ impl VoteAccounts {
             };
             let has_balance = available_balance >= minimum_vote_account_balance;
 
-            if !has_bls || !has_stake || !has_balance {
+            if !has_bls || !has_stake || !has_balance || !eligible(pubkey) {
                 continue;
             }
             entries_to_sort.push((pubkey, vote_account, *stake));

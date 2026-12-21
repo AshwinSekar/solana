@@ -1021,7 +1021,7 @@ mod tests {
                 FeeRateGovernor::new(0, 0),
                 Rent::default(),
                 ClusterType::Development,
-                &FeatureSet::all_enabled(),
+                &FeatureSet::development_genesis(),
                 vec![],
             );
             genesis_config.epoch_schedule = EpochSchedule::without_warmup();

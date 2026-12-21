@@ -485,6 +485,8 @@ pub enum VATHealthError {
     NoBLSPubkey,
     #[error("insufficient lamports in vote account: {0} < {1}")]
     InsufficientFundsInVoteAccount(u64, u64),
+    #[error("missing ML-DSA-44 registration")]
+    NoMlDsaPubkey,
 }
 
 /// Bank's common fields shared by all supported snapshot versions for deserialization.
@@ -1341,8 +1343,9 @@ impl Bank {
             let stakes = bank.get_top_epoch_stakes();
             let stakes = SerdeStakesToStakeFormat::from(stakes);
             for epoch in 0..=bank.get_leader_schedule_epoch(bank.slot) {
-                bank.epoch_stakes
-                    .insert(epoch, VersionedEpochStakes::new(stakes.clone(), epoch));
+                let record = VersionedEpochStakes::new(stakes.clone(), epoch);
+                bank.cache_ml_dsa_keys(&record);
+                bank.epoch_stakes.insert(epoch, record);
             }
             bank.update_stake_history(None);
         }
@@ -1822,12 +1825,8 @@ impl Bank {
 
         // Apply stake rewards and commission using the VAT-filtered distribution
         // vote-account snapshot.
-        let filtered_distribution_vote_accounts = unfiltered_distribution_vote_accounts
-            .clone_and_filter_for_vat(
-                MAX_ALPENGLOW_VOTE_ACCOUNTS,
-                self.minimum_vote_account_balance_for_vat(),
-                self.feature_set.snapshot().block_revenue_sharing,
-            );
+        let filtered_distribution_vote_accounts =
+            self.filter_for_vat(&unfiltered_distribution_vote_accounts);
         reward_epoch_delegated_stakes.set(self, &filtered_distribution_vote_accounts);
         let cached_vote_accounts =
             self.get_cached_vote_accounts(rewarded_epoch, &filtered_distribution_vote_accounts);
@@ -2292,6 +2291,7 @@ impl Bank {
 
         bank.refresh_slot_params_from_snapshot(genesis_config);
         bank.initialize_after_snapshot_restore(|| rewards_calculation_thread_pool);
+        bank.restore_genesis_ml_dsa_keys(genesis_config);
 
         datapoint_info!(
             "bank-new-from-fields",
@@ -2722,6 +2722,7 @@ impl Bank {
                 new_epoch_stakes.total_stake(),
             );
 
+            self.cache_ml_dsa_keys(&new_epoch_stakes);
             self.maybe_burn_vat_from_staked_accounts(&new_epoch_stakes);
 
             // It is expensive to log the details of epoch stakes. Only log them at "trace"
@@ -2954,6 +2955,11 @@ impl Bank {
             return Err(VATHealthError::NoBLSPubkey);
         }
 
+        if self.feature_set.snapshot().require_ml_dsa_44_for_vat
+            && self.ml_dsa_registration(vote_account_pubkey).is_none()
+        {
+            return Err(VATHealthError::NoMlDsaPubkey);
+        }
         let my_balance = vote_account.lamports();
         let minimum_required_balance = self
             .minimum_vote_account_balance_for_vat()
@@ -6623,11 +6629,59 @@ impl Bank {
     /// Returns the `Stakes` as filtered by SIMD-0357
     /// See `VoteAccounts::clone_and_filter_for_vat` for the full criteria
     pub fn get_top_epoch_stakes(&self) -> Stakes<StakeAccount<Delegation>> {
-        self.stakes_cache.stakes().clone_and_filter_for_vat(
+        let stakes = self.stakes_cache.stakes();
+        Stakes::new(self.filter_for_vat(stakes.vote_accounts()), self.epoch())
+    }
+
+    fn filter_for_vat(&self, accounts: &VoteAccounts) -> VoteAccounts {
+        let features = self.feature_set.snapshot();
+        accounts.filter_for_vat(
             MAX_ALPENGLOW_VOTE_ACCOUNTS,
             self.minimum_vote_account_balance_for_vat(),
-            self.feature_set.snapshot().block_revenue_sharing,
+            features.block_revenue_sharing,
+            |address| {
+                !features.require_ml_dsa_44_for_vat || self.ml_dsa_registration(address).is_some()
+            },
         )
+    }
+
+    fn ml_dsa_registration(&self, address: &Pubkey) -> Option<AccountSharedData> {
+        let (pda, _) = solana_vote::ml_dsa::registration_address(address);
+        let account = self.get_account(&pda)?;
+        (*account.owner() == solana_sdk_ids::vote::ID
+            && account.data().len() == solana_vote::ml_dsa::PUBLIC_KEY_BYTES)
+            .then_some(account)
+    }
+
+    fn cache_ml_dsa_keys(&self, record: &VersionedEpochStakes) {
+        if self.feature_set.snapshot().register_ml_dsa_44 {
+            record.cache_ml_dsa_keys(|address| {
+                self.ml_dsa_registration(address)?.data().try_into().ok()
+            });
+        }
+    }
+
+    // V4 epoch stakes identify admitted addresses but the PDA lives outside
+    // vote state. Its latest value cannot authenticate a historical key, even
+    // with the storage slot (AccountsDB can repack ancient accounts). Only
+    // genesis selections can be reconstructed here. Replay of each subsequent
+    // selection populates its cache without changing the snapshot format.
+    fn restore_genesis_ml_dsa_keys(&self, genesis: &GenesisConfig) {
+        if !self.feature_set.snapshot().register_ml_dsa_44 {
+            return;
+        }
+        for epoch in 0..=self.get_leader_schedule_epoch(0) {
+            if let Some(record) = self.epoch_stakes(epoch) {
+                record.cache_ml_dsa_keys(|address| {
+                    let (pda, _) = solana_vote::ml_dsa::registration_address(address);
+                    let account = genesis.accounts.get(&pda)?;
+                    if account.owner != solana_sdk_ids::vote::ID {
+                        return None;
+                    }
+                    account.data.as_slice().try_into().ok()
+                });
+            }
+        }
     }
 
     /// Calculates and sets block id for `bank`.

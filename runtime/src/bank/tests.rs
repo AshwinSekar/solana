@@ -5132,8 +5132,17 @@ fn test_fuzz_instructions() {
 // new feature that affects the bank hash, you should update this test to use a
 // test matrix that tests the bank hash calculation with and without your
 // added feature.
-#[test]
-fn test_bank_hash_consistency() {
+#[test_case(false, [
+    "DPrNiTL6knphkp6HxWTMqaqJfqsJZhr19ZvhDDvNLYsb",
+    "HTFF3JEuyrGY27Rah5dER9akYYrAL1HqoM9cPLseQyMq",
+    "EHxsiBzeLSMvgVcRQER8hMrbWemSuVwaGCT2NR9bVS73",
+]; "without_pq_vat")]
+#[test_case(true, [
+    "GgeJaEnzawTud7uF4c17QFt92scr9Vu9GJaETfF5Hta5",
+    "AfF9s5Ax39wDrSidiaG8x1BuvSuiFuSKLd3XJn67pjfp",
+    "3kxXBnbWAdvhmtPwWWMYkHgUEpnJtdL7DybPQEUddBuM",
+]; "with_pq_vat")]
+fn test_bank_hash_consistency(require_pq_key: bool, expected_hashes: [&str; 3]) {
     const VALIDATOR_STAKE_LAMPORTS: u64 = 100 * LAMPORTS_PER_SOL;
 
     let mut genesis_config = GenesisConfig {
@@ -5179,9 +5188,22 @@ fn test_bank_hash_consistency() {
             .map(|(pubkey, account)| (pubkey, Account::from(account))),
     );
 
-    // Set the feature set to all enabled so that we detect any inconsistencies
-    // in the hash computation that may arise from feature set changes
-    let feature_set = FeatureSet::all_enabled();
+    let mut feature_set = FeatureSet::all_enabled();
+    if require_pq_key {
+        // Register only the first validator. The second must be filtered at the epoch boundary.
+        use solana_vote::ml_dsa::{PUBLIC_KEY_BYTES, registration_address};
+        let mut registration = Account::empty(
+            genesis_config.rent.minimum_balance(PUBLIC_KEY_BYTES),
+            &solana_sdk_ids::vote::ID,
+        );
+        registration.data = vec![7; PUBLIC_KEY_BYTES];
+        genesis_config.accounts.insert(
+            registration_address(&validator_keypairs[0].vote_keypair.pubkey()).0,
+            registration,
+        );
+    } else {
+        feature_set.deactivate(&feature_set::require_ml_dsa_44_for_vat::ID);
+    }
     // Keep the genesis blockhash used by the fixed bank hash expectations.
     let genesis_hash = genesis_config.hash();
     genesis_utils::add_genesis_vote_reward_account(&mut genesis_config);
@@ -5264,25 +5286,16 @@ fn test_bank_hash_consistency() {
         goto_end_of_slot(Arc::clone(&bank));
         if bank.slot == 0 {
             assert_eq!(bank.epoch(), 0);
-            assert_eq!(
-                bank.hash().to_string(),
-                "DPrNiTL6knphkp6HxWTMqaqJfqsJZhr19ZvhDDvNLYsb",
-            );
+            assert_eq!(bank.hash().to_string(), expected_hashes[0]);
         }
 
         if bank.slot == 32 {
             assert_eq!(bank.epoch(), 1);
-            assert_eq!(
-                bank.hash().to_string(),
-                "HTFF3JEuyrGY27Rah5dER9akYYrAL1HqoM9cPLseQyMq",
-            );
+            assert_eq!(bank.hash().to_string(), expected_hashes[1]);
         }
         if bank.slot == 128 {
             assert_eq!(bank.epoch(), 2);
-            assert_eq!(
-                bank.hash().to_string(),
-                "EHxsiBzeLSMvgVcRQER8hMrbWemSuVwaGCT2NR9bVS73",
-            );
+            assert_eq!(bank.hash().to_string(), expected_hashes[2]);
             break;
         }
         bank = Arc::new(new_from_parent(bank));
@@ -12031,4 +12044,112 @@ fn test_commit_noop_transaction_no_fees(relax_fee_payer_constraint: bool) {
         bank.capitalization(),
         bank.calculate_capitalization_for_tests()
     );
+}
+
+#[test]
+fn test_pq_registration_vat_and_rotation() {
+    use solana_vote::ml_dsa::{PUBLIC_KEY_BYTES, registration_address};
+    let validators = [
+        ValidatorVoteKeypairs::new_rand(),
+        ValidatorVoteKeypairs::new_rand(),
+    ];
+    let GenesisConfigInfo {
+        genesis_config: mut genesis,
+        mint_keypair,
+        ..
+    } = create_genesis_config_with_vote_accounts(10_000_000, &validators, vec![100, 200]);
+    let vote = validators[0].vote_keypair.pubkey();
+    let other = validators[1].vote_keypair.pubkey();
+    let pda = registration_address(&vote).0;
+    let mut registration = Account::empty(100, &solana_sdk_ids::vote::ID);
+    registration.data = vec![7; PUBLIC_KEY_BYTES];
+    genesis.accounts.insert(pda, registration);
+    genesis.epoch_schedule = EpochSchedule::custom(64, 64, false);
+    let mut bank = Bank::new_for_tests(&genesis);
+    assert!(bank.epoch_stakes(0).unwrap().vote_account_stake(&other) > 0);
+    assert!(
+        bank.get_top_epoch_stakes()
+            .vote_accounts()
+            .get(&other)
+            .is_some()
+    );
+    bank.activate_feature(&feature_set::require_ml_dsa_44_for_vat::ID);
+    assert!(matches!(
+        bank.get_vat_health_for_next_epoch(&other),
+        Err(VATHealthError::NoMlDsaPubkey)
+    ));
+    assert!(
+        bank.get_top_epoch_stakes()
+            .vote_accounts()
+            .get(&other)
+            .is_none()
+    );
+    // With a single seat, the unregistered 200-stake validator cannot
+    // displace the registered 100-stake validator at the cutoff.
+    {
+        let stakes = bank.stakes_cache.stakes();
+        let candidates = stakes.vote_accounts();
+        let balance = bank.minimum_vote_account_balance_for_vat();
+        assert!(
+            candidates
+                .clone_and_filter_for_vat(1, balance, false)
+                .get(&other)
+                .is_some()
+        );
+        let admitted = candidates.filter_for_vat(1, balance, false, |address| {
+            bank.ml_dsa_registration(address).is_some()
+        });
+        assert!(admitted.get(&vote).is_some());
+    }
+    assert!(bank.get_vote_account(&pda).is_none());
+    let (bank, _forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = Arc::new(Bank::new_from_parent(bank, SlotLeader::new_unique(), 1));
+    // The vote account is also its own authorized withdrawer in this fixture.
+    let ix = solana_vote::ml_dsa::register_ml_dsa_44(
+        &vote,
+        &vote,
+        &mint_keypair.pubkey(),
+        &[8; PUBLIC_KEY_BYTES],
+    );
+    let message = v1::Message::try_compile_with_config(
+        &mint_keypair.pubkey(),
+        &[ix],
+        bank.last_blockhash(),
+        v1::TransactionConfig {
+            compute_unit_limit: Some(200_000),
+            loaded_accounts_data_size_limit: Some(64 * 1024 * 1024),
+            ..v1::TransactionConfig::empty()
+        },
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V1(message),
+        &[&mint_keypair, &validators[0].vote_keypair],
+    )
+    .unwrap();
+    assert_eq!(bank.try_process_entry_transactions([tx]), Ok(vec![Ok(())]));
+    assert_eq!(
+        bank.get_account(&pda).unwrap().data(),
+        &[8; PUBLIC_KEY_BYTES]
+    );
+    let mut child = Bank::new_from_parent(bank, SlotLeader::new_unique(), 64);
+    let keys = |epoch| child.epoch_stakes(epoch).unwrap().ml_dsa_keys().unwrap();
+    assert_eq!(keys(1)[&vote], [7; PUBLIC_KEY_BYTES]);
+    assert_eq!(keys(2)[&vote], [8; PUBLIC_KEY_BYTES]);
+    assert_eq!(child.epoch_stakes(2).unwrap().vote_account_stake(&other), 0);
+    // A restored bank has the latest PDA but no per-epoch key caches. Only
+    // the genesis selections can be recovered without replaying a boundary.
+    for epoch in 1..=2 {
+        let record = VersionedEpochStakes::new_for_tests(
+            child.epoch_vote_accounts(epoch).unwrap().clone(),
+            epoch,
+        );
+        child.set_epoch_stakes_for_test(epoch, record);
+    }
+    child.restore_genesis_ml_dsa_keys(&genesis);
+    assert_eq!(
+        child.epoch_stakes(1).unwrap().ml_dsa_keys().unwrap()[&vote],
+        [7; PUBLIC_KEY_BYTES]
+    );
+    assert!(child.epoch_stakes(2).unwrap().ml_dsa_keys().is_none());
 }
