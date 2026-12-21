@@ -2,13 +2,14 @@
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     super::vote_history::*,
+    agave_votor_messages::consensus_message::Block,
     log::trace,
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     solana_signer::Signer,
     std::{
         fs::{self, File},
-        io::{self, BufReader, BufWriter},
+        io::{self, BufReader, BufWriter, Write},
         path::PathBuf,
     },
     wincode::{SchemaRead, SchemaWrite},
@@ -68,7 +69,9 @@ impl SavedVoteHistoryVersions {
     }
 
     fn serialize_into(&self, file: &mut File) -> Result<()> {
-        wincode::config::serialize_into(BufWriter::new(file), self, vote_history_wincode_config())?;
+        let mut writer = BufWriter::new(file);
+        wincode::config::serialize_into(&mut writer, self, vote_history_wincode_config())?;
+        writer.flush()?;
         Ok(())
     }
 
@@ -125,6 +128,18 @@ impl SavedVoteHistory {
 pub trait VoteHistoryStorage: Sync + Send {
     fn load(&self, node_pubkey: &Pubkey) -> Result<VoteHistory>;
     fn store(&self, saved_vote_history: &SavedVoteHistoryVersions) -> Result<()>;
+
+    /// Require durability of the most recent store before allowing PQ signing.
+    /// In-memory and other implementations without a durability guarantee must
+    /// fail closed. The ordinary BLS path does not call this method.
+    fn sync_for_pq(
+        &self,
+        _node_pubkey: &Pubkey,
+        _vote_account: Pubkey,
+        _block: Block,
+    ) -> Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "no durable PQ vote storage").into())
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -157,6 +172,13 @@ impl FileVoteHistoryStorage {
             .join(format!("vote_history-{node_pubkey}"))
             .with_extension("bin")
     }
+
+    fn read_history(file: &File, node_pubkey: &Pubkey) -> Result<VoteHistory> {
+        let mut stream = BufReader::new(file);
+        let saved: SavedVoteHistoryVersions =
+            wincode::config::deserialize_from(&mut stream, vote_history_wincode_config())?;
+        saved.try_into_vote_history(node_pubkey)
+    }
 }
 
 impl VoteHistoryStorage for FileVoteHistoryStorage {
@@ -167,13 +189,7 @@ impl VoteHistoryStorage for FileVoteHistoryStorage {
         // Ensure to create parent dir here, because restore() precedes save() always
         fs::create_dir_all(filename.parent().unwrap())?;
 
-        // New format
-        let file = File::open(&filename)?;
-        let mut stream = BufReader::new(file);
-
-        let saved_vote_history: SavedVoteHistoryVersions =
-            wincode::config::deserialize_from(&mut stream, vote_history_wincode_config())?;
-        saved_vote_history.try_into_vote_history(node_pubkey)
+        Self::read_history(&File::open(&filename)?, node_pubkey)
     }
 
     fn store(&self, saved_vote_history: &SavedVoteHistoryVersions) -> Result<()> {
@@ -189,8 +205,36 @@ impl VoteHistoryStorage for FileVoteHistoryStorage {
             // file.sync_all() hurts performance; pipeline sync-ing and submitting votes to the cluster!
         }
         fs::rename(&new_filename, &filename)?;
-        // self.path.parent().sync_all() hurts performance same as the above sync
         Ok(())
+    }
+
+    fn sync_for_pq(&self, node_pubkey: &Pubkey, vote_account: Pubkey, block: Block) -> Result<()> {
+        let path = self.filename(node_pubkey);
+        // The sole writer can replace this file with another BLS save or a
+        // later reservation while we sync. Check the signed contents of the
+        // same file descriptor and retry a concurrent rename.
+        for _ in 0..3 {
+            let file = File::open(&path)?;
+            let history = Self::read_history(&file, node_pubkey)?;
+            if !matches!(history.last_pq_vote, Some((account, last))
+                if account == vote_account && (last == block || last.slot > block.slot))
+            {
+                return Err(VoteHistoryError::WrongVoteHistory(format!(
+                    "missing PQ reservation for {vote_account} at {block:?}"
+                )));
+            }
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                File::open(&self.vote_history_path)?.sync_all()?;
+                if file.metadata()?.ino() != fs::metadata(&path)?.ino() {
+                    continue;
+                }
+            }
+            return Ok(());
+        }
+        Err(io::Error::other("PQ history changed during sync").into())
     }
 }
 
@@ -211,7 +255,8 @@ mod test {
     const MAX_SLOTS_WITHOUT_FINALIZATION: usize = 30_000;
     const BINCODE_LEN_SIZE: usize = size_of::<u64>();
     const SERIALIZED_BLOCK_SIZE: usize = size_of::<u64>() + size_of::<Hash>();
-    const FIXED_SIZE_EXCLUDING_PARENT_READY: usize = 104;
+    // Worst-case tail is Some((vote account, last PQ block)).
+    const FIXED_SIZE_EXCLUDING_PARENT_READY: usize = 104 + 1 + 32 + SERIALIZED_BLOCK_SIZE;
     const GENESIS_STATE_SIZE: usize = 88;
     // Notar + four NotarFallback votes + SkipFallback, including all indexes.
     const MAX_LOCAL_VOTE_STATE_SIZE_PER_SLOT: usize = 450;
@@ -246,7 +291,7 @@ mod test {
         assert_eq!(wincode::serialized_size(&Block::default()).unwrap(), 40);
 
         let estimated_size = estimate_max_vote_history_size(MAX_SLOTS_WITHOUT_FINALIZATION);
-        assert_eq!(estimated_size, 18_015_120_256);
+        assert_eq!(estimated_size, 18_015_120_329);
         assert!(estimated_size < VOTE_HISTORY_PREALLOCATION_SIZE_LIMIT);
         assert!(
             <BincodeLen as SeqLen<VoteHistoryWincodeConfig>>::prealloc_check::<u8>(estimated_size)
@@ -288,6 +333,58 @@ mod test {
             .store(&SavedVoteHistoryVersions::from(saved_vote_history))
             .unwrap();
         assert_eq!(storage.load(&keypair.pubkey()).unwrap(), vote_history);
+    }
+
+    #[test]
+    fn test_pq_history_legacy_and_signed_tail() {
+        let tmp = TempDir::new().unwrap();
+        let storage = FileVoteHistoryStorage::new(tmp.path().to_path_buf());
+        let identity = Keypair::new();
+        let node = identity.pubkey();
+        let mut history = VoteHistory::new(node, 10);
+
+        // Legacy history ended at the root, before the optional PQ value.
+        let mut old = SavedVoteHistory::new(&history, &identity).unwrap();
+        assert_eq!(old.data.pop(), Some(0));
+        old.signature = identity.sign_message(&old.data);
+        storage.store(&old.into()).unwrap();
+        assert_eq!(storage.load(&node).unwrap(), history);
+
+        let decision = (Pubkey::new_unique(), Block::new_unique(11));
+        history.last_pq_vote = Some(decision);
+        history.set_root(12);
+        history.add_vote(Vote::new_skip_vote(13));
+        history.save(&storage, &identity).unwrap();
+        storage.sync_for_pq(&node, decision.0, decision.1).unwrap();
+        assert!(
+            storage
+                .sync_for_pq(&node, Pubkey::new_unique(), decision.1)
+                .is_err()
+        );
+        assert!(
+            storage
+                .sync_for_pq(&node, decision.0, Block::new_unique(11))
+                .is_err()
+        );
+        assert!(
+            storage
+                .sync_for_pq(&node, decision.0, Block::new_unique(12))
+                .is_err()
+        );
+        assert_eq!(storage.load(&node).unwrap().last_pq_vote, Some(decision));
+
+        let mut corrupt = SavedVoteHistory::new(&history, &identity).unwrap();
+        corrupt.data.pop();
+        storage.store(&corrupt.into()).unwrap();
+        assert!(matches!(
+            storage.load(&node),
+            Err(VoteHistoryError::InvalidSignature)
+        ));
+        assert!(
+            NullVoteHistoryStorage::default()
+                .sync_for_pq(&node, decision.0, decision.1)
+                .is_err()
+        );
     }
 
     #[test]

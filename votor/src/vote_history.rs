@@ -41,7 +41,7 @@ impl VoteHistoryVersions {
     feature = "stable-abi",
     derive(StableAbi, StableAbiSample),
     frozen_abi(
-        abi_digest = "MYpTecggZfULsn6SC1bojefNFK1R5kjBZg7wE8H8dHF",
+        abi_digest = "3bfNgAPV8VejhNba3sxpLuDdyimrTLAmFHCS9HJJ26XP",
         abi_serializer = "wincode"
     )
 )]
@@ -86,6 +86,11 @@ pub struct VoteHistory {
     /// The latest root set by the voting loop. The above structures will not
     /// contain votes for slots before `root`
     root: Slot,
+
+    /// SIMD-0772. Keep the last signing decision even after root passes it.
+    /// Vote histories predating activation have no such record.
+    #[wincode(with = "wincode::adapter::DefaultOnEmptyRead<Option<(Pubkey, Block)>>")]
+    pub(crate) last_pq_vote: Option<(Pubkey, Block)>,
 }
 
 impl VoteHistory {
