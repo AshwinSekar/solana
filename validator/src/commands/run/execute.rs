@@ -446,6 +446,8 @@ pub fn execute(
 
     let mut validator_config = ValidatorConfig {
         log_config,
+        pq_keypair: matches.value_of("pq_keypair").map(PathBuf::from),
+        verify_pq_finality: matches.is_present("verify_pq_finality"),
         require_vote_history: !matches.is_present("do_not_require_vote_history"),
         vote_history_storage,
         max_genesis_archive_unpacked_size: MAX_GENESIS_ARCHIVE_UNPACKED_SIZE,

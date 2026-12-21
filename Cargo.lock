@@ -7926,6 +7926,7 @@ dependencies = [
  "lazy-lru",
  "libc",
  "log",
+ "lru 0.19.2",
  "min-max-heap",
  "num_cpus",
  "num_enum",
@@ -7981,6 +7982,7 @@ dependencies = [
  "solana-measure",
  "solana-message",
  "solana-metrics",
+ "solana-ml-dsa-keypair",
  "solana-native-token",
  "solana-net-utils",
  "solana-nonce",
@@ -8026,6 +8028,7 @@ dependencies = [
  "solana-unified-scheduler-pool",
  "solana-validator-exit",
  "solana-version",
+ "solana-vote",
  "solana-vote-program",
  "spl-memo-interface",
  "static_assertions",
@@ -8042,6 +8045,7 @@ dependencies = [
  "tokio-util 0.7.19",
  "trees",
  "wincode",
+ "zeroize",
 ]
 
 [[package]]

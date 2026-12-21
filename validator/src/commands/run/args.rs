@@ -156,6 +156,20 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             ),
     )
     .arg(
+        Arg::with_name("pq_keypair")
+            .long("pq-finality-keypair")
+            .value_name("FILE")
+            .takes_value(true)
+            .requires("vote_account")
+            .conflicts_with("no_voting")
+            .help("Raw 32-byte ML-DSA-44 seed for SIMD-0772 voting. Also enables verification."),
+    )
+    .arg(
+        Arg::with_name("verify_pq_finality")
+            .long("verify-pq-finality")
+            .help("Verify post-quantum votes and save qualifying certificates under the ledger"),
+    )
+    .arg(
         Arg::with_name("vote_account")
             .long("vote-account")
             .value_name("ADDRESS")

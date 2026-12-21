@@ -106,6 +106,7 @@ pub struct Tvu {
     peer_list_service: PeerListService,
     drop_bank_service: DropBankService,
     bls_sigverifier: JoinHandle<()>,
+    pq_service: Option<JoinHandle<()>>,
     votor: Votor,
     commitment_service: AggregateCommitmentService,
     votor_transport_endpoint: QuicDatagramEndpoint,
@@ -121,6 +122,8 @@ pub struct TvuSockets {
 }
 
 pub struct TvuConfig {
+    pub pq_keypair: Option<std::path::PathBuf>,
+    pub pq_proof_dir: Option<std::path::PathBuf>,
     pub blockstore_cleanup_strategy: BlockstoreCleanupStrategy,
     pub shred_version: u16,
     // Validators from which repairs are requested
@@ -139,6 +142,8 @@ pub struct TvuConfig {
 impl Default for TvuConfig {
     fn default() -> Self {
         Self {
+            pq_keypair: None,
+            pq_proof_dir: None,
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             shred_version: 0,
             repair_validators: None,
@@ -317,6 +322,31 @@ impl Tvu {
             );
         }
         let votor_ban_sender = endpoint.ban_sender();
+        let mut sig_channels = SigVerifierChannels::new(
+            votor_ingress_receiver,
+            certificate_receiver,
+            verified_voter_slots_sender,
+            reward_aggregates_sender.clone(),
+            consensus_message_sender,
+            consensus_metrics_sender.clone(),
+        );
+        let (pq_service, pq_voting) = if let Some(dir) = tvu_config.pq_proof_dir {
+            let (sender, receiver) = bounded(MAX_ALPENGLOW_PACKET_NUM);
+            sig_channels.pq_fragments = Some(sender);
+            let (service, voting) = crate::pq_finality::spawn(
+                *vote_account,
+                tvu_config.pq_keypair,
+                dir,
+                sharable_banks.clone(),
+                cluster_info.clone(),
+                receiver,
+                votor_egress.clone(),
+                exit.clone(),
+            )?;
+            (Some(service), voting)
+        } else {
+            (None, None)
+        };
         let bls_sigverifier = bls_sigverifier::spawn_service(
             exit.clone(),
             SigVerifierContext {
@@ -328,14 +358,7 @@ impl Tvu {
                 num_threads: tvu_config.bls_sigverify_threads.get(),
                 generated_cert_types: generated_cert_types.clone(),
             },
-            SigVerifierChannels::new(
-                votor_ingress_receiver,
-                certificate_receiver,
-                verified_voter_slots_sender,
-                reward_aggregates_sender.clone(),
-                consensus_message_sender,
-                consensus_metrics_sender.clone(),
-            ),
+            sig_channels,
         );
 
         let (fetch_sender, fetch_receiver) = EvictingSender::new_bounded(SHRED_FETCH_CHANNEL_SIZE);
@@ -452,7 +475,7 @@ impl Tvu {
         let (footer_certs_sender, footer_certs_receiver) = bounded(MAX_ALPENGLOW_PACKET_NUM);
 
         let votor_config = VotorConfig {
-            pq_voting: None,
+            pq_voting,
             exit: exit.clone(),
             validator_exit,
             vote_account: *vote_account,
@@ -561,6 +584,7 @@ impl Tvu {
             peer_list_service,
             drop_bank_service,
             bls_sigverifier,
+            pq_service,
             votor,
             commitment_service,
             votor_transport_endpoint: endpoint,
@@ -591,6 +615,9 @@ impl Tvu {
         // peer_list_service must be joined after votor_transport_endpoint.
         self.peer_list_service.join()?;
         self.bls_sigverifier.join()?;
+        if let Some(service) = self.pq_service {
+            service.join()?;
+        }
         self.votor.join()?;
         self.commitment_service.join()?;
         Ok(())

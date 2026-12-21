@@ -79,6 +79,7 @@ itertools = { workspace = true }
 lazy-lru = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
+lru = { workspace = true }
 min-max-heap = { workspace = true }
 num_cpus = { workspace = true }
 num_enum = { workspace = true }
@@ -125,6 +126,7 @@ solana-ledger = { workspace = true }
 solana-measure = { workspace = true }
 solana-message = { workspace = true }
 solana-metrics = { workspace = true }
+solana-ml-dsa-keypair = { workspace = true }
 solana-native-token = { workspace = true }
 solana-net-utils = { workspace = true }
 solana-nonce = { workspace = true, features = ["wincode"] }
@@ -177,6 +179,7 @@ tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 trees = { workspace = true }
 wincode = { workspace = true }
+zeroize = "1.8.2"
 
 [target.'cfg(not(any(target_env = "msvc", target_os = "freebsd")))'.dependencies]
 jemalloc-ctl = { workspace = true }
@@ -214,6 +217,7 @@ solana-rpc = { path = "../rpc", features = ["agave-unstable-api", "dev-context-o
 solana-signer-store = { workspace = true }
 solana-system-program = { path = "../programs/system", features = ["agave-unstable-api"] }
 solana-unified-scheduler-pool = { path = "../unified-scheduler-pool", features = ["agave-unstable-api", "dev-context-only-utils"] }
+solana-vote = { workspace = true }
 solana-vote-program = { path = "../programs/vote", features = ["agave-unstable-api", "dev-context-only-utils"] }
 spl-memo-interface = { workspace = true }
 static_assertions = { workspace = true }

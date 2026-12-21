@@ -11,6 +11,8 @@ pub fn safe_clone_config(config: &ValidatorConfig) -> ValidatorConfig {
         expected_bank_hash: config.expected_bank_hash,
         expected_shred_version: config.expected_shred_version,
         voting_disabled: config.voting_disabled,
+        pq_keypair: config.pq_keypair.clone(),
+        verify_pq_finality: config.verify_pq_finality,
         account_paths: config.account_paths.clone(),
         rpc_config: config.rpc_config.clone(),
         on_start_geyser_plugin_config_files: config.on_start_geyser_plugin_config_files.clone(),

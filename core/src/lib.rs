@@ -20,6 +20,7 @@ pub mod epoch_specs;
 pub mod fetch_stage;
 pub mod forwarding_stage;
 pub mod gen_keys;
+mod pq_finality;
 pub mod record_channels;
 pub mod repair;
 pub mod replay_stage;

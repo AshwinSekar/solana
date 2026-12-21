@@ -322,6 +322,8 @@ pub struct ValidatorConfig {
     pub expected_bank_hash: Option<Hash>,
     pub expected_shred_version: Option<u16>,
     pub voting_disabled: bool,
+    pub pq_keypair: Option<PathBuf>,
+    pub verify_pq_finality: bool,
     pub account_paths: Vec<PathBuf>,
     pub rpc_config: JsonRpcConfig,
     /// Specifies which plugins to start up with
@@ -403,6 +405,8 @@ impl ValidatorConfig {
             expected_bank_hash: None,
             expected_shred_version: None,
             voting_disabled: false,
+            pq_keypair: None,
+            verify_pq_finality: false,
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             blockstore_options: BlockstoreOptions::default_for_tests(),
             account_paths: Vec::new(),
@@ -1607,6 +1611,12 @@ impl Validator {
             completed_data_sets_sender,
             bank_notification_sender.clone(),
             TvuConfig {
+                pq_keypair: config
+                    .pq_keypair
+                    .clone()
+                    .filter(|_| !config.voting_disabled),
+                pq_proof_dir: (config.verify_pq_finality || config.pq_keypair.is_some())
+                    .then(|| ledger_path.join("pq-finality")),
                 blockstore_cleanup_strategy: config.blockstore_cleanup_strategy,
                 shred_version: node.info.shred_version(),
                 repair_validators: config.repair_validators.clone(),
