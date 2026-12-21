@@ -452,6 +452,7 @@ impl Tvu {
         let (footer_certs_sender, footer_certs_receiver) = bounded(MAX_ALPENGLOW_PACKET_NUM);
 
         let votor_config = VotorConfig {
+            pq_voting: None,
             exit: exit.clone(),
             validator_exit,
             vote_account: *vote_account,

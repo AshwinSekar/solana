@@ -51,6 +51,7 @@ use {
     thiserror::Error,
 };
 
+mod pq;
 mod stats;
 
 /// Banks that have completed replay, but are yet to be voted on
@@ -59,6 +60,7 @@ pub(crate) type PendingBlocks = BTreeMap<Slot, Vec<(Block, Block, BankId)>>;
 
 /// Inputs for the event handler thread
 pub(crate) struct EventHandlerContext {
+    pub(crate) pq_voting: Option<crate::votor::PqVoting>,
     pub(crate) exit: Arc<AtomicBool>,
     pub(crate) validator_exit: Arc<std::sync::RwLock<Exit>>,
 
@@ -124,6 +126,7 @@ impl EventHandler {
 
     fn event_loop(context: EventHandlerContext) -> Result<(), EventLoopError> {
         let EventHandlerContext {
+            pq_voting,
             exit,
             validator_exit,
             event_receiver,
@@ -163,6 +166,7 @@ impl EventHandler {
                 return Err(EventLoopError::SetIdentityError(e));
             }
             Self::send_vote_history_to_consensus_pool(&local_context.my_pubkey, &mut vctx)?;
+            let mut pq = pq_voting.map(|hooks| pq::PqSigner::new(hooks, &vctx));
 
             while !exit.load(Ordering::Relaxed) {
                 let mut receive_event_time = Measure::start("receive_event");
@@ -189,6 +193,11 @@ impl EventHandler {
                     .receive_event_time_us
                     .saturating_add(receive_event_time.as_us() as u32);
 
+                // Direct finalization and replay can arrive in either order, including
+                // after the ordinary Alpenglow root has advanced past this block.
+                if let Some(pq) = &mut pq {
+                    pq.on_event(&event, &mut vctx, &ctx.blockstore);
+                }
                 let root_bank = vctx.sharable_banks.root();
                 if event.should_ignore(root_bank.slot().max(vctx.vote_history.root())) {
                     local_context.stats.ignored = local_context.stats.ignored.saturating_add(1);
@@ -1683,6 +1692,150 @@ mod tests {
     }
 
     #[test]
+    fn test_pq_recovery_waits_for_a_fresh_certificate_after_rollback() {
+        let mut context = setup();
+        let root = context.bank_forks.read().unwrap().root_bank();
+        let parent = context.create_block_only(1, root);
+        let child = context.create_block_only(3, parent.clone());
+        let (votes, rx) = bounded(1);
+        let hooks = crate::votor::PqVoting {
+            prior_proofs: true,
+            eligible: Arc::new(|_| true),
+            latest_certificate: Arc::default(),
+            votes,
+        };
+        let latest = hooks.latest_certificate.clone();
+        let vctx = &mut context.voting_context;
+        let blockstore = &context.shared_context.blockstore;
+        let mut signer = pq::PqSigner::new(hooks, vctx);
+        let mut finalize = |bank: Arc<Bank>| {
+            let slot = bank.slot();
+            let block = Block {
+                slot,
+                block_id: bank.block_id().unwrap(),
+            };
+            signer.on_event(
+                &VotorEvent::Block(CompletedBlock { slot, bank }),
+                vctx,
+                blockstore,
+            );
+            signer.on_event(
+                &VotorEvent::Finalized {
+                    block,
+                    finalization_type: FinalizationType::Fast,
+                },
+                vctx,
+                blockstore,
+            );
+            block
+        };
+        let anchor = finalize(parent);
+        assert!(rx.is_empty());
+        *latest.write().unwrap() = Some(anchor);
+        let candidate = finalize(child);
+        let identity = vctx.vote_history.node_pubkey;
+        assert_eq!(
+            rx.try_recv().unwrap().into_synced_block(identity).unwrap(),
+            candidate
+        );
+        assert_eq!(
+            context
+                .vote_history_storage
+                .load(&identity)
+                .unwrap()
+                .last_pq_vote,
+            Some((vctx.vote_account_pubkey, candidate)),
+        );
+    }
+
+    #[test]
+    fn test_pq_vote_needs_replay_and_direct_finalization_in_either_order() {
+        for finalization_type in [FinalizationType::Fast, FinalizationType::Slow] {
+            let mut context = setup();
+            let root = context.bank_forks.read().unwrap().root_bank();
+            let bank = context.create_block_only(1, root);
+            let child = context.create_block_only(3, bank.clone());
+            let block = Block {
+                slot: 1,
+                block_id: bank.block_id().unwrap(),
+            };
+            let replay = VotorEvent::Block(CompletedBlock { slot: 1, bank });
+            let finalized = VotorEvent::Finalized {
+                block,
+                finalization_type,
+            };
+            let (first, second) = match finalization_type {
+                FinalizationType::Fast => (finalized, replay),
+                FinalizationType::Slow => (replay, finalized),
+            };
+            let (votes, rx) = bounded(1);
+            let hooks = crate::votor::PqVoting {
+                prior_proofs: false,
+                eligible: Arc::new(|_| true),
+                latest_certificate: Arc::default(),
+                votes,
+            };
+            let vctx = &mut context.voting_context;
+            let blockstore = &context.shared_context.blockstore;
+            let mut signer = pq::PqSigner::new(hooks, vctx);
+            signer.on_event(&first, vctx, blockstore);
+            signer.on_event(&first, vctx, blockstore);
+            let fork = VotorEvent::Finalized {
+                block: Block::new_unique(1),
+                finalization_type,
+            };
+            signer.on_event(&fork, vctx, blockstore);
+            assert!(rx.is_empty());
+            signer.on_event(&second, vctx, blockstore);
+
+            // The signed file already contains the decision before the signer
+            // is allowed to extract the block from the queued request.
+            let identity = vctx.vote_history.node_pubkey;
+            let restored = context.vote_history_storage.load(&identity).unwrap();
+            assert_eq!(
+                restored.last_pq_vote,
+                Some((vctx.vote_account_pubkey, block))
+            );
+            assert_eq!(
+                rx.try_recv().unwrap().into_synced_block(identity).unwrap(),
+                block
+            );
+            signer.on_event(&second, vctx, blockstore);
+            signer.on_event(&first, vctx, blockstore);
+            assert!(rx.is_empty());
+
+            // Child reuses replay's verified parent link across a skipped slot.
+            // An identity change before durable sync must cancel the request.
+            let child_block = Block {
+                slot: 3,
+                block_id: child.block_id().unwrap(),
+            };
+            signer.on_event(
+                &VotorEvent::Block(CompletedBlock {
+                    slot: 3,
+                    bank: child,
+                }),
+                vctx,
+                blockstore,
+            );
+            signer.on_event(
+                &VotorEvent::Finalized {
+                    block: child_block,
+                    finalization_type,
+                },
+                vctx,
+                blockstore,
+            );
+            assert!(matches!(
+                rx.try_recv()
+                    .unwrap()
+                    .into_synced_block(Pubkey::new_unique()),
+                Err(VoteHistoryError::WrongVoteHistory(_))
+            ));
+        }
+    }
+
+    #[test]
     fn test_received_block_event_and_parent_ready_event() {
         // Test different orders of received block event and parent ready event
         // some will send Notarize immediately, some will wait for parent ready
@@ -1925,6 +2078,7 @@ mod tests {
         let blockstore = shared_context.blockstore.clone();
         blockstore.set_first_shred_sender(first_shred_sender);
         let event_handler = EventHandler::new(EventHandlerContext {
+            pq_voting: None,
             exit: exit.clone(),
             validator_exit: Arc::default(),
             event_receiver,

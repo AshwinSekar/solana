@@ -118,8 +118,48 @@ impl Drop for ExitOnDrop {
     }
 }
 
+/// Post-quantum voting hooks. Only persisted decisions reach the signer.
+pub struct PqVoting {
+    /// The ledger already contains PQ state even if the root was rolled back.
+    pub prior_proofs: bool,
+    /// Checks activation, admission, signing key and identity on the replayed bank.
+    pub eligible: Arc<dyn Fn(&solana_runtime::bank::Bank) -> bool + Send + Sync>,
+    pub votes: Sender<PqRequest>,
+    /// Highest newly verified, directly PQ-finalized block since startup.
+    pub latest_certificate: Arc<RwLock<Option<Block>>>,
+}
+
+/// A reserved PQ vote. The signer can only extract its block after syncing
+/// the identity's vote history. This keeps fsync off the BLS voting thread.
+pub struct PqRequest {
+    pub(crate) block: Block,
+    pub(crate) vote_account: Pubkey,
+    pub(crate) identity: Pubkey,
+    pub(crate) storage: Arc<dyn VoteHistoryStorage>,
+}
+
+impl PqRequest {
+    pub fn into_synced_block(
+        self,
+        identity: Pubkey,
+    ) -> Result<Block, crate::vote_history::VoteHistoryError> {
+        if identity != self.identity {
+            return Err(crate::vote_history::VoteHistoryError::WrongVoteHistory(
+                format!(
+                    "PQ request for {} at slot {} after identity changed to {identity}",
+                    self.identity, self.block.slot,
+                ),
+            ));
+        }
+        self.storage
+            .sync_for_pq(&identity, self.vote_account, self.block)?;
+        Ok(self.block)
+    }
+}
+
 /// Inputs to Votor
 pub struct VotorConfig {
+    pub pq_voting: Option<PqVoting>,
     pub exit: Arc<AtomicBool>,
     pub validator_exit: Arc<RwLock<Exit>>,
     // Validator config
@@ -185,6 +225,7 @@ pub struct Votor {
 impl Votor {
     pub fn new(config: VotorConfig) -> Self {
         let VotorConfig {
+            pq_voting,
             exit,
             validator_exit,
             vote_account,
@@ -268,6 +309,7 @@ impl Votor {
         )));
 
         let event_handler_context = EventHandlerContext {
+            pq_voting,
             exit: exit.clone(),
             validator_exit: validator_exit.clone(),
             event_receiver,
