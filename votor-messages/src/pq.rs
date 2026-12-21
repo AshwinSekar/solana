@@ -1,4 +1,4 @@
-//! SIMD-0772 post-quantum finalization votes.
+//! SIMD-0772 post-quantum finalization votes and direct proofs.
 //!
 //! The QUIC envelope is independent of the V1 BLS message codec. The
 //! signature authenticates the block and vote address, not the fragment
@@ -8,11 +8,13 @@ use {
     crate::consensus_message::Block,
     lru::LruCache,
     ml_dsa::{EncodedVerifyingKey, MlDsa44, Signature, VerifyingKey},
+    solana_clock::Epoch,
     solana_hash::Hash,
     solana_ml_dsa_keypair::MlDsa44Keypair,
     solana_pubkey::Pubkey,
     solana_signer::SignerError,
     std::{
+        collections::{BTreeMap, HashSet},
         num::NonZeroUsize,
         time::{Duration, Instant},
     },
@@ -170,6 +172,199 @@ impl Reassembler {
     }
 }
 
+/// A direct proof for a block. An imported certificate needs all of the
+/// signature, stake and continuity checks applied to live votes.
+#[derive(Clone, Debug, Eq, PartialEq, SchemaRead, SchemaWrite)]
+pub struct Certificate {
+    /// The common block.
+    pub block: Block,
+    /// Distinct votes meeting both thresholds.
+    pub votes: Vec<Vote>,
+}
+
+impl Certificate {
+    /// Verify a complete direct proof using authenticated E and E+1 records.
+    /// The lookup must supply each vote account's (key, stake) in that order.
+    /// The totals must include all admitted stake in the respective epochs.
+    /// Reject any duplicate or invalid vote, even after reaching quorum.
+    /// Epoch continuity is a separate check.
+    pub fn verify<'a>(
+        &self,
+        totals: [u64; 2],
+        mut lookup: impl FnMut(&Pubkey) -> Option<[(&'a PublicKey, u64); 2]>,
+    ) -> bool {
+        let mut quorum = Quorum::default();
+        for vote in &self.votes {
+            let Some([current, next]) = lookup(&vote.vote_account) else {
+                return false;
+            };
+            if vote.block != self.block || !quorum.count(vote, current, next, totals) {
+                return false;
+            }
+        }
+        quorum.reached(totals)
+    }
+}
+
+#[derive(Default)]
+struct Quorum {
+    seen: HashSet<Pubkey>,
+    signed: [u128; 2],
+}
+
+impl Quorum {
+    fn count(
+        &mut self,
+        vote: &Vote,
+        current: (&PublicKey, u64),
+        next: (&PublicKey, u64),
+        totals: [u64; 2],
+    ) -> bool {
+        if self.seen.contains(&vote.vote_account)
+            || current.1 == 0
+            || next.1 == 0
+            || current.0 != next.0
+            || !vote.verify(current.0)
+        {
+            return false;
+        }
+        let signed = [
+            self.signed[0].saturating_add(u128::from(current.1)),
+            self.signed[1].saturating_add(u128::from(next.1)),
+        ];
+        if signed[0] > u128::from(totals[0]) || signed[1] > u128::from(totals[1]) {
+            return false;
+        }
+        self.seen.insert(vote.vote_account);
+        self.signed = signed;
+        true
+    }
+
+    fn reached(&self, totals: [u64; 2]) -> bool {
+        self.signed.iter().zip(totals).all(|(signed, total)| {
+            total != 0 && signed.saturating_mul(5) >= u128::from(total).saturating_mul(3)
+        })
+    }
+}
+
+/// Incrementally verify a direct proof against two fixed epoch records.
+pub struct Tally {
+    block: Block,
+    quorum: Quorum,
+    votes: Vec<Vote>,
+    complete: bool,
+}
+
+impl Tally {
+    /// Start a tally for the exact slot and block ID.
+    pub fn new(block: Block) -> Self {
+        Self {
+            block,
+            quorum: Quorum::default(),
+            votes: Vec::new(),
+            complete: false,
+        }
+    }
+
+    /// Whether no valid vote has been counted. Only nonempty tallies need
+    /// to occupy space in the verifier's bounded block cache.
+    pub fn is_empty(&self) -> bool {
+        self.quorum.seen.is_empty()
+    }
+
+    /// Supply the vote account's registered key and stake from E and E+1,
+    /// plus both **full** admitted totals. Use the same records throughout.
+    /// Returns the direct proof once, when both thresholds are first met.
+    pub fn add(
+        &mut self,
+        vote: Vote,
+        current: (&PublicKey, u64),
+        next: (&PublicKey, u64),
+        totals: [u64; 2],
+    ) -> Option<Certificate> {
+        if self.complete
+            || vote.block != self.block
+            || !self.quorum.count(&vote, current, next, totals)
+        {
+            return None;
+        }
+        self.votes.push(vote);
+        if self.quorum.reached(totals) {
+            self.complete = true;
+            Some(Certificate {
+                block: self.block,
+                votes: std::mem::take(&mut self.votes),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Direct proofs can arrive out of order. Keep the furthest proof for each
+/// pending epoch and never advance over an unproved epoch.
+pub struct Continuity {
+    activation: Epoch,
+    first_missing: Epoch,
+    latest: Option<Block>,
+    pending: BTreeMap<Epoch, Block>,
+}
+
+impl Continuity {
+    /// Start at the activation epoch, with no proofs yet.
+    pub fn new(activation_epoch: Epoch) -> Self {
+        Self {
+            activation: activation_epoch,
+            first_missing: activation_epoch,
+            latest: None,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    /// Record a verified direct proof and return the highest newly
+    /// reportable block. Callers must derive the epoch from the block slot
+    /// and reject slots before activation.
+    pub fn record(&mut self, epoch: Epoch, block: Block) -> Option<Block> {
+        if epoch < self.activation {
+            return None;
+        }
+        let old = self.latest;
+        if epoch < self.first_missing {
+            self.advance(block);
+        } else {
+            self.pending
+                .entry(epoch)
+                .and_modify(|pending| {
+                    if pending.slot < block.slot {
+                        *pending = block;
+                    }
+                })
+                .or_insert(block);
+            while let Some(next) = self.pending.remove(&self.first_missing) {
+                self.advance(next);
+                self.first_missing = self.first_missing.saturating_add(1);
+            }
+        }
+        self.latest.filter(|_| old != self.latest)
+    }
+
+    fn advance(&mut self, block: Block) {
+        if self.latest.is_none_or(|latest| latest.slot < block.slot) {
+            self.latest = Some(block);
+        }
+    }
+
+    /// Highest block with a verified direct proof and continuous epoch coverage.
+    pub fn latest(&self) -> Option<Block> {
+        self.latest
+    }
+
+    /// First epoch still requiring a direct proof.
+    pub fn first_missing(&self) -> Epoch {
+        self.first_missing
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +485,123 @@ mod tests {
         assert!(parts.push(peer, &b, 1).is_none());
         assert!(parts.push(peer, &c, 1).is_none());
         assert_eq!(parts.push(peer, &a, 1), Some(vote));
+    }
+
+    #[test]
+    fn test_pq_exact_threshold_in_each_epoch() {
+        let signer = MlDsa44Keypair::from_seed(&[1; 32]);
+        let key = signer.public_key();
+        let address = Pubkey::new_from_array([6; 32]);
+        let vote = Vote::sign(block(3), address, &signer).unwrap();
+        for (weights, totals, expected) in [
+            ([60, 60], [100, 100], true),
+            ([60, 59], [100, 100], false),
+            ([59, 60], [100, 100], false),
+            ([3, 5], [5, 9], false),
+            ([3, 6], [5, 9], true),
+            ([0, 1], [0, 1], false),
+            ([u64::MAX, u64::MAX], [u64::MAX; 2], true),
+        ] {
+            let mut tally = Tally::new(vote.block);
+            let proof = tally.add(vote.clone(), (key, weights[0]), (key, weights[1]), totals);
+            assert_eq!(proof.is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn test_pq_proof_distinct_accounts_and_key_rotation() {
+        let signer = MlDsa44Keypair::from_seed(&[3; 32]);
+        let key = signer.public_key();
+        let other = MlDsa44Keypair::from_seed(&[4; 32]);
+        let first = Vote::sign(block(3), Pubkey::new_from_array([7; 32]), &signer).unwrap();
+        let second = Vote::sign(block(3), Pubkey::new_from_array([8; 32]), &other).unwrap();
+        let mut tally = Tally::new(first.block);
+        assert!(
+            tally
+                .add(first.clone(), (key, 80), (other.public_key(), 90), [100; 2])
+                .is_none()
+        );
+        let mut forged = first.clone();
+        forged.signature[0] ^= 1;
+        assert!(
+            tally
+                .add(forged, (key, 100), (key, 100), [100; 2])
+                .is_none()
+        );
+        let wrong_block = Vote::sign(block(4), first.vote_account, &signer).unwrap();
+        assert!(
+            tally
+                .add(wrong_block, (key, 100), (key, 100), [100; 2])
+                .is_none()
+        );
+        assert!(tally.is_empty());
+        for _ in 0..2 {
+            assert!(
+                tally
+                    .add(first.clone(), (key, 50), (key, 40), [100; 2])
+                    .is_none()
+            );
+        }
+        assert!(!tally.is_empty());
+        let proof = tally
+            .add(
+                second.clone(),
+                (other.public_key(), 10),
+                (other.public_key(), 20),
+                [100; 2],
+            )
+            .unwrap();
+        assert_eq!(proof.votes, [first.clone(), second]);
+        assert_eq!(proof.block, first.block);
+        assert!(tally.add(first, (key, 50), (key, 40), [100; 2]).is_none());
+        let bytes = wincode::serialize(&proof).unwrap();
+        assert_eq!(wincode::deserialize::<Certificate>(&bytes).unwrap(), proof);
+    }
+
+    #[test]
+    fn test_pq_verify_imported_proof() {
+        let signer = MlDsa44Keypair::from_seed(&[5; 32]);
+        let key = signer.public_key();
+        let address = Pubkey::new_from_array([9; 32]);
+        let vote = Vote::sign(block(7), address, &signer).unwrap();
+        let lookup =
+            |vote_account: &Pubkey| (*vote_account == address).then_some([(key, 60), (key, 30)]);
+        let mut proof = Certificate {
+            block: vote.block,
+            votes: vec![vote.clone()],
+        };
+        let bytes = wincode::serialize(&proof).unwrap();
+        let restored: Certificate = wincode::deserialize(&bytes).unwrap();
+        assert!(restored.verify([100, 50], lookup));
+        assert!(!restored.verify([100, 51], lookup));
+        assert!(!restored.verify([100, 50], |_| None));
+        proof.votes.push(vote);
+        assert!(!proof.verify([100, 50], lookup));
+        proof.votes.pop();
+        proof.votes[0].signature[0] ^= 1;
+        assert!(!proof.verify([100, 50], lookup));
+        proof.votes.clear();
+        assert!(!proof.verify([0, 0], lookup));
+    }
+
+    #[test]
+    fn test_pq_epoch_gaps_and_late_proofs() {
+        let mut chain = Continuity::new(7);
+        assert_eq!(chain.record(6, block(61)), None);
+        assert_eq!(chain.record(8, block(80)), None);
+        assert_eq!(chain.record(8, block(83)), None);
+        assert_eq!(chain.record(8, block(82)), None);
+        assert_eq!(chain.latest(), None);
+        assert_eq!(chain.first_missing(), 7);
+        assert_eq!(chain.record(7, block(70)), Some(block(83)));
+        assert_eq!(chain.record(7, block(72)), None);
+        assert_eq!(chain.record(8, block(89)), Some(block(89)));
+        assert_eq!(chain.record(11, block(110)), None);
+        assert_eq!(chain.record(10, block(100)), None);
+        assert_eq!(chain.first_missing(), 9);
+        assert_eq!(chain.latest(), Some(block(89)));
+        assert_eq!(chain.record(9, block(90)), Some(block(110)));
+        assert_eq!(chain.first_missing(), 12);
+        assert_eq!(chain.record(11, block(110)), None);
     }
 }
