@@ -5311,8 +5311,8 @@ fn pubkeys_by_owner(
 /// Tests determinism of a bank hash across snapshot restores and epoch
 /// boundaries.
 ///
-/// The genesis config includes all feature accounts, so adding or rekeying a
-/// feature requires updating the expected hash.
+/// Adding or rekeying a feature account in development genesis requires
+/// updating the expected hash.
 #[test]
 fn test_bank_hash_deterministic_with_stakes_cache() {
     const NUM_VALIDATORS: usize = 128;
@@ -5591,7 +5591,7 @@ fn test_bank_hash_deterministic_with_stakes_cache() {
 
     assert_eq!(
         bank2.hash().to_string(),
-        "HHzb719C9ZPqpaZS1pnz9yj9ThGhPpKLrBu9LX6hKadz",
+        "AeHAPLY86UWJP6Ak2wF8En59Aaz6uWhEwoGJtA3vCY9b",
     );
 }
 

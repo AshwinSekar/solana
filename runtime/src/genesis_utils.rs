@@ -150,7 +150,7 @@ pub fn create_genesis_config_with_default_rent(mint_lamports: u64) -> GenesisCon
         mint_lamports,
         &solana_pubkey::new_rand(), // validator_pubkey
         0,                          // validator_stake_lamports
-        &FeatureSet::all_enabled(),
+        &FeatureSet::development_genesis(),
         Rent::default(),
     )
 }
@@ -165,7 +165,7 @@ pub fn create_genesis_config_with_vote_accounts(
         voting_keypairs,
         stakes,
         ClusterType::Development,
-        FeatureSet::all_enabled(),
+        FeatureSet::development_genesis(),
     )
 }
 
@@ -175,7 +175,7 @@ pub fn create_genesis_config_with_tower_vote_accounts(
     voting_keypairs: &[impl Borrow<ValidatorVoteKeypairs>],
     stakes: Vec<u64>,
 ) -> GenesisConfigInfo {
-    let mut feature_set = FeatureSet::all_enabled();
+    let mut feature_set = FeatureSet::development_genesis();
     feature_set.deactivate(&agave_feature_set::alpenglow::id());
     create_genesis_config_with_vote_accounts_and_cluster_type(
         mint_lamports,
@@ -299,7 +299,7 @@ pub fn create_genesis_config_with_tower_leader(
     validator_stake_lamports: u64,
 ) -> GenesisConfigInfo {
     let mint_keypair = Keypair::from_seed(&MINT_KEYPAIR_SEED).unwrap();
-    let mut feature_set = FeatureSet::all_enabled();
+    let mut feature_set = FeatureSet::development_genesis();
     feature_set.deactivate(&agave_feature_set::alpenglow::id());
     create_genesis_config_with_leader_with_mint_keypair_and_feature_set(
         mint_keypair,
@@ -322,7 +322,7 @@ pub fn create_genesis_config_with_leader_with_mint_keypair(
         mint_lamports,
         validator_pubkey,
         validator_stake_lamports,
-        &FeatureSet::all_enabled(),
+        &FeatureSet::development_genesis(),
         Rent::free(),
     )
 }
@@ -425,7 +425,7 @@ pub fn activate_all_features_tower(genesis_config: &mut GenesisConfig) {
 
 fn do_activate_all_features<const IS_ALPENGLOW: bool>(genesis_config: &mut GenesisConfig) {
     // Activate all features at genesis in development mode
-    for feature_id in FeatureSet::default().inactive() {
+    for feature_id in FeatureSet::development_genesis().active().keys() {
         if IS_ALPENGLOW || *feature_id != agave_feature_set::alpenglow::id() {
             activate_feature(genesis_config, *feature_id);
         }

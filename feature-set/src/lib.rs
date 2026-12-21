@@ -86,6 +86,9 @@ pub struct FeatureSnapshot {
     pub raise_block_limit_200ms_100m: bool,
     pub increase_tx_v1_account_lock_limit_128: bool,
     pub reject_unregistered_static_syscalls: bool,
+    pub register_ml_dsa_44: bool,
+    pub require_ml_dsa_44_for_vat: bool,
+    pub pq_finalization_votes: bool,
     pub enable_tx_v2: bool,
 }
 
@@ -200,6 +203,9 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             reject_unregistered_static_syscalls: is_active(
                 &reject_unregistered_static_syscalls::ID,
             ),
+            register_ml_dsa_44: is_active(&register_ml_dsa_44::ID),
+            require_ml_dsa_44_for_vat: is_active(&require_ml_dsa_44_for_vat::ID),
+            pq_finalization_votes: is_active(&pq_finalization_votes::ID),
             enable_tx_v2: is_active(&enable_tx_v2::ID),
         }
     }
@@ -284,6 +290,15 @@ impl FeatureSet {
         hash_set
     }
 
+    /// Development genesis without mandatory PQ keys. Operators must have
+    /// a chance to register before enforcement and voting can be activated.
+    pub fn development_genesis() -> Self {
+        let mut features = Self::all_enabled();
+        features.deactivate(&require_ml_dsa_44_for_vat::ID);
+        features.deactivate(&pq_finalization_votes::ID);
+        features
+    }
+
     /// All features enabled, useful for testing
     pub fn all_enabled() -> Self {
         let active = AHashMap::from_iter((*FEATURE_NAMES).keys().cloned().map(|key| (key, 0)));
@@ -358,6 +373,7 @@ impl FeatureSet {
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
             reject_unregistered_static_syscalls: snapshot.reject_unregistered_static_syscalls,
+            register_ml_dsa_44: snapshot.register_ml_dsa_44,
         }
     }
 
@@ -427,6 +443,7 @@ impl FeatureSet {
             loader_v3_remove_extend_program,
             invoke_signed_v2,
             reject_unregistered_static_syscalls,
+            register_ml_dsa_44,
         }
     }
 }
@@ -1695,6 +1712,21 @@ pub mod reject_unregistered_static_syscalls {
     solana_pubkey::declare_id!("H5hLYYo9dfybeLVAyD9zBAf7CdWSqi1MFR9gYba1tWFZ");
 }
 
+pub mod register_ml_dsa_44 {
+    // Temporary development ID. Replace before cluster activation.
+    solana_pubkey::declare_id!("PqReg11111111111111111111111111111111111111");
+}
+
+pub mod require_ml_dsa_44_for_vat {
+    // Temporary development ID. Replace before cluster activation.
+    solana_pubkey::declare_id!("PqVat11111111111111111111111111111111111111");
+}
+
+pub mod pq_finalization_votes {
+    // Temporary development ID. Replace before cluster activation.
+    solana_pubkey::declare_id!("PqFin11111111111111111111111111111111111111");
+}
+
 pub mod enable_tx_v2 {
     // Temporary development ID. Replace before cluster activation.
     solana_pubkey::declare_id!("TxV2Dev111111111111111111111111111111111111");
@@ -2853,6 +2885,18 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             reject_unregistered_static_syscalls::id(),
             "SIMD-0706: Reject unknown syscalls and `sol_alloc_free_`",
+        ),
+        (
+            register_ml_dsa_44::id(),
+            "SIMD-0772: Enable ML-DSA-44 vote account registration",
+        ),
+        (
+            require_ml_dsa_44_for_vat::id(),
+            "SIMD-0772: Require ML-DSA-44 registration for VAT",
+        ),
+        (
+            pq_finalization_votes::id(),
+            "SIMD-0772: Enable post-quantum finalization votes",
         ),
         (
             enable_tx_v2::id(),

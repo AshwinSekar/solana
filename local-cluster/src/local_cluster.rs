@@ -254,7 +254,7 @@ impl LocalCluster {
         let leader_pubkey = leader_keypair.pubkey();
         let leader_node = Node::new_localhost_with_pubkey(&leader_pubkey);
 
-        let feature_set = FeatureSet::all_enabled();
+        let feature_set = FeatureSet::development_genesis();
 
         let GenesisConfigInfo {
             mut genesis_config,

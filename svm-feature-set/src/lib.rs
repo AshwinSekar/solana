@@ -47,6 +47,7 @@ pub struct SVMFeatureSet {
     pub loader_v3_remove_extend_program: bool,
     pub invoke_signed_v2: bool,
     pub reject_unregistered_static_syscalls: bool,
+    pub register_ml_dsa_44: bool,
 }
 
 impl SVMFeatureSet {
@@ -98,6 +99,7 @@ impl SVMFeatureSet {
             loader_v3_remove_extend_program: true,
             invoke_signed_v2: true,
             reject_unregistered_static_syscalls: true,
+            register_ml_dsa_44: true,
         }
     }
 }
