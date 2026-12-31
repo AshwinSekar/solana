@@ -1700,15 +1700,15 @@ pub mod remove_transaction_v0 {
 }
 
 pub mod enable_pq_finalization_key_registration {
-    solana_pubkey::declare_id!("MLDSA44KeyRegistration111111111111111111111");
+    solana_pubkey::declare_id!("JDpXX8rAG1xadUt1WW6B4L7raQcUBWDcQmmkcaPhHxeY");
 }
 
 pub mod require_pq_finalization_key_for_vat {
-    solana_pubkey::declare_id!("MLDSA44UniqueKeyForVAT111111111111111111111");
+    solana_pubkey::declare_id!("DvQ9t6ZAJU3u9UFSCBp8RmdTKMc1aRSbq7TmzAkkAEjz");
 }
 
 pub mod enable_pq_finalization_votes {
-    solana_pubkey::declare_id!("MLDSA44PQFina1izationVotes11111111111111111");
+    solana_pubkey::declare_id!("39j7v6g8y4xdVjRCN2D6oFZobrZaVKPSiT8LHzLR4bog");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
